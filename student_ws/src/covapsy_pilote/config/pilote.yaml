@@ -4,7 +4,7 @@
 # « /**/pilote » : s'applique au nœud pilote quel que soit son namespace (/pilote, /car1/pilote).
 /**/pilote:
   ros__parameters:
-    vitesse: 1.0              # m/s, CONSTANTE  <- AMÉLIORATION 1
+    vitesse: 2.0              # m/s, CONSTANTE  <- AMÉLIORATION 1
     distance_securite: 1.0    # m, anti-collision droit devant
     k_direction: 1.0
     k_murs: 0.8
@@ -13,3 +13,13 @@
     portee: 4.0               # m
     lissage: 15               # points
     vitesse_recul: 0.5        # m/s
+    # --- pilote intelligent (chemins relatifs à student_ws) ---
+    enregistrer: false        # true : enregistre scans + commandes
+    fichier_donnees: ia/donnees   # -> ia/donnees_<date_heure>.pkl, un fichier par session
+    mode_intelligent: false   # true : le réseau conduit (clone, puis A2C)
+    apprentissage: false      # true : l'A2C explore et apprend en roulant
+    poids_clone: ia/poids_mlp.npz
+    poids_a2c: ia/poids_a2c.npz   # supprimez-le pour repartir du clone
+    a2c_sigma: 0.1            # exploration
+    a2c_gamma: 0.95
+    distance_choc: 0.18       # m

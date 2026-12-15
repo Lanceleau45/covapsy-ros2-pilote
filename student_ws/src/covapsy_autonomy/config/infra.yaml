@@ -19,6 +19,12 @@
     d_clear: 0.6
     t_reverse_max: 2.0
     use_ultrasound: true
+    detect_stall: true           # calage : avance demandée mais roues arrêtées (odom)
+    v_stall: 0.05                # m/s, roues considérées arrêtées en dessous
+    cmd_stall: 0.2               # m/s, vitesse commandée au-dessus de laquelle on vérifie
+    t_stall: 1.0                 # s calée avant la marche arrière
+    t_reverse_min_stall: 1.0     # s de recul minimum (l'avant paraît souvent déjà dégagé)
+    d_rear_stall: 0.12           # m : calée, on recule même avec peu de place (watchdog : 0.10)
 
 /**/safety_watchdog:
   ros__parameters:

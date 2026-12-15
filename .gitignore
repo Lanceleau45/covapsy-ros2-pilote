@@ -6,3 +6,5 @@ __pycache__/
 .devcontainer/certificats/*.crt
 # historique personnel des chronos (covapsy chrono)
 student_ws/chronos.csv
+# données enregistrées par le pilote (volumineuses)
+student_ws/ia/*.pkl

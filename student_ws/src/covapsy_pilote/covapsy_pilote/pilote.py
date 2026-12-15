@@ -28,11 +28,24 @@ Réglages = PARAMÈTRES ROS 2 (fichier config/pilote.yaml), modifiables EN MARCH
 
 Conventions REP 103 : angle et braquage > 0 = GAUCHE ; vitesse > 0 = AVANT.
 Limites : braquage 0,35 rad, vitesse 3 m/s (au-delà, saturé par la sécurité).
-Pistes d'amélioration : repères « AMÉLIORATION », README (§8, le défi vitesse).
+Pistes d'amélioration : repères « AMÉLIORATION », README (§7, le défi vitesse).
+
+PILOTE INTELLIGENT (réseau de neurones en NumPy pur, voir les deux fichiers) :
+  1. CLONAGE  (behavioral_cloning.py) : enregistrer le pilote classique (enregistrer: true),
+     entraîner un réseau qui l'imite, puis le laisser conduire (mode_intelligent: true).
+     DAgger : enregistrer: true ET mode_intelligent: true -> le clone conduit, le pilote
+     classique note ce qu'il aurait fait ; on ré-entraîne sur TOUS les fichiers (cloner ia/).
+  2. A2C      (advantage_a2c.py) : partir du clone et l'améliorer par renforcement en
+     roulant (apprentissage: true). Récompense : calculer_recompense() (AMÉLIORATION 5).
+  Le pas à pas est dans le README, §8.
 =====================================================================================
 """
 import math
+import os
+import pickle
+import signal
 import time
+from datetime import datetime
 
 from ackermann_msgs.msg import AckermannDriveStamped
 from covapsy_interfaces.msg import RaceState, Ultrasons
@@ -41,12 +54,15 @@ import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Float32
 from visualization_msgs.msg import Marker
 
+from covapsy_pilote.advantage_a2c import ActorCritic
+from covapsy_pilote.behavioral_cloning import scan_vers_entree, sortie_vers_commande
 from covapsy_pilote.outils_scan import distance_secteur, limiter, lisser, scan_vers_tableaux
 
 BRAQUAGE_MAX = 0.35          # rad (≈ 20°), butée mécanique de la TT02
@@ -68,7 +84,27 @@ PARAMETRES = {
     'portee': (4.0, 'm, distances saturées au-delà'),
     'lissage': (15, 'points, lissage du scan (1 point par degré)'),
     'vitesse_recul': (0.5, 'm/s, vitesse de marche arrière'),
+    # --- pilote intelligent (chemins relatifs = par rapport à student_ws) ---
+    'enregistrer': (False, 'enregistrer scans + commandes (pour le clonage) ; sauvé à '
+                           "l'arrêt du nœud ou en repassant à false"),
+    'fichier_donnees': ('ia/donnees', 'préfixe des fichiers de données : chaque '
+                                      'enregistrement crée <préfixe>_<date_heure>.pkl'),
+    'mode_intelligent': (False, 'true : le réseau conduit à la place du pilote classique'),
+    'apprentissage': (False, "true : l'A2C explore et apprend en roulant"),
+    'poids_clone': ('ia/poids_mlp.npz', 'réseau appris par clonage (behavioral_cloning.py)'),
+    'poids_a2c': ('ia/poids_a2c.npz', "réseau amélioré par l'A2C : chargé s'il existe, "
+                                      "sauvé pendant l'apprentissage"),
+    'a2c_sigma': (0.1, "amplitude de l'exploration (bruit sur la commande avant tanh)"),
+    'a2c_gamma': (0.95, 'importance du futur dans la récompense (0 < gamma < 1)'),
+    'distance_choc': (0.18, 'm, scan plus proche que ça = choc : fin d\'épisode, punition'),
 }
+
+
+def chemin_ia(nom):
+    """Chemin relatif -> dans student_ws (COVAPSY_STUDENT_WS), quel que soit le dossier courant."""
+    if os.path.isabs(nom):
+        return nom
+    return os.path.join(os.environ.get('COVAPSY_STUDENT_WS', os.getcwd()), nom)
 
 
 class Pilote(Node):
@@ -98,6 +134,15 @@ class Pilote(Node):
         self.pub_cible = self.create_publisher(Float32, 'pilote/angle_cible', 10)
         self.pub_marqueur = self.create_publisher(Marker, 'pilote/marqueur', 10)
 
+        # 5. PILOTE INTELLIGENT : données pour le clonage, agent A2C
+        self.data = self.donnees_vides()
+        self.enregistrait = False    # pour sauver quand « enregistrer » repasse à false
+        self.agent = None            # créé au premier scan en mode intelligent
+        self.agent_state = None      # transition en cours (s, a, u), None = pas encore de s
+        self.agent_action = [[0.0, 0.0]]
+        self.agent_u = None
+        self.stats = {'n': 0, 'recompense': 0.0, 'chocs': 0}
+
         self.get_logger().info('pilote prêt : en attente de /scan et de /race/state')
 
     def p(self, cle):
@@ -110,22 +155,146 @@ class Pilote(Node):
     def on_etat(self, msg: RaceState):
         if msg.state != self.etat:
             self.get_logger().info(f'état de course : {msg.state} ({msg.reason})')
+        if (msg.state == RaceState.REVERSING and self.agent is not None
+                and self.agent_state is not None and self.p('apprentissage')):
+            self.terminer_episode()               # bloqué contre un mur : grosse punition
+        if msg.state != RaceState.RACING:
+            self.agent_state = None               # pas de transition à cheval sur un arrêt
         self.etat = msg.state
 
     def on_ultrasons(self, msg: Ultrasons):
         """Les 4 ultrasons (avant, arriere, gauche, droite) en m ; inf = rien à moins de 2 m."""
         self.us = msg
 
+    def pilotage_classique(self, msg, angles, distances):
+        braquage, angle_cible = self.calculer_braquage(angles, distances)
+        vitesse = self.calculer_vitesse(angles, distances, braquage)
+        self.publier_debogage(msg, angle_cible, angles, distances)
+        return vitesse, braquage
+
+    def pilote_intelligent(self, angles, distances):
+        """Le réseau conduit : clone seul, ou clone amélioré en ligne par l'A2C."""
+        if self.agent is None:
+            try:
+                self.agent = self.creer_agent()
+            except (OSError, ValueError, KeyError, AssertionError) as e:   # pas de réseau
+                self.get_logger().error(f'pilote intelligent impossible ({e}) : '
+                                        'retour au pilote classique (mode_intelligent=false)')
+                self.set_parameters([Parameter('mode_intelligent', value=False)])
+                return 0.0, 0.0                           # un seul scan à l'arrêt
+        X = scan_vers_entree(angles, distances).reshape((1, -1))   # même prétraitement
+        apprendre = self.p('apprentissage')                         # qu'au clonage !
+        self.agent.sigma, self.agent.gamma = self.p('a2c_sigma'), self.p('a2c_gamma')
+
+        # transition précédente (s, a, u) --> récompense r, état suivant s' = X
+        done = False
+        if apprendre and self.agent_state is not None:
+            r, done = self.calculer_recompense(angles, distances)
+            self.agent.learn(self.agent_state, self.agent_action, self.agent_u, r, X, done)
+            self.suivre_apprentissage(r, done)
+
+        cmd_norm, u = self.agent.choose_action(X, explorer=apprendre)
+        if done:      # choc : l'épisode s'arrête, la prochaine transition part de zéro
+            self.agent_state = None
+        else:
+            self.agent_state, self.agent_action, self.agent_u = X, cmd_norm, u
+        return sortie_vers_commande(cmd_norm[0])
+
+    def creer_agent(self):
+        """Acteur = poids A2C s'ils existent (reprise), sinon le clone."""
+        a2c, clone = chemin_ia(self.p('poids_a2c')), chemin_ia(self.p('poids_clone'))
+        depart = a2c if os.path.isfile(a2c) else clone
+        if not os.path.isfile(depart):
+            raise FileNotFoundError(f'aucun réseau : {clone} (lancer behavioral_cloning)')
+        agent = ActorCritic(poids_clone=depart, sigma=self.p('a2c_sigma'),
+                            gamma=self.p('a2c_gamma'))
+        if depart == a2c:
+            agent.charger_critique(a2c)
+        self.get_logger().info(f'pilote intelligent : réseau {depart}')
+        return agent
+
+    def calculer_recompense(self, angles, distances):
+        """Récompense de la DERNIÈRE commande, vue depuis le nouveau scan -> (r, done).
+
+        AMÉLIORATION 5 : c'est VOUS qui dites à l'A2C ce qu'est « bien conduire ».
+        Ici : aller vite rapporte, frôler un mur coûte, un choc coûte cher et termine
+        l'épisode. Essayez autre chose (rester au milieu, braquer en douceur...) et
+        regardez ce que la voiture apprend : elle optimise EXACTEMENT ce que vous écrivez.
+        """
+        vitesse_prec = float(self.agent_action[0][1])           # dans [-1, 1] (x 3 m/s)
+        
+        proche = min(distance_secteur(angles, distances, -100, 100), self.us.avant)
+        if proche < self.p('distance_choc'):
+            return -1.0, True
+        r = vitesse_prec                                       # vite = bien
+        r -= 0.5 * max(0.0, (0.5 - proche) / 0.5)              # trop près d'un mur = mal
+        return r, False
+
+    def terminer_episode(self):
+        """Passage en marche arrière : la dernière commande a mené au blocage."""
+        s = self.agent_state
+        self.agent.learn(s, self.agent_action, self.agent_u, -1.0, s, True)
+        self.suivre_apprentissage(-1.0, True)
+        self.agent_state = None
+
+    def suivre_apprentissage(self, r, done):
+        st = self.stats
+        st['n'] += 1
+        st['recompense'] += 0.01 * (r - st['recompense'])     # moyenne glissante
+        st['chocs'] += int(done)
+        self.get_logger().info(
+            f"A2C pas {self.agent.n_pas}  récompense moy. {st['recompense']:+.3f}  "
+            f"chocs {st['chocs']}", throttle_duration_sec=2.0)
+        if st['n'] % 1000 == 0:                                # sauvegarde régulière
+            self.agent.sauver(chemin_ia(self.p('poids_a2c')))
+
+    @staticmethod
+    def donnees_vides():
+        return {'scan_angle': [], 'scan_distance': [], 'pilote_angle': [],
+                'pilote_vitesse': [], 'pilote_etat': []}
+
+    def sauvegarder(self):
+        """Appelé à l'arrêt du nœud : données enregistrées et réseau A2C.
+
+        Ctrl+C est ignoré le temps de l'écriture (ros2 launch en envoie souvent deux) :
+        un fichier à moitié écrit serait illisible.
+        """
+        ancien = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if self.data['pilote_angle']:
+                # un NOUVEAU fichier à chaque fois : rien n'est écrasé, on cumule les
+                # pistes en donnant tous les fichiers au clonage (cloner ia/)
+                prefixe = chemin_ia(self.p('fichier_donnees'))
+                prefixe = prefixe[:-4] if prefixe.endswith('.pkl') else prefixe
+                chemin = f"{prefixe}_{datetime.now():%Y-%m-%d_%Hh%Mm%S}.pkl"
+                os.makedirs(os.path.dirname(chemin), exist_ok=True)
+                with open(chemin + '.tmp', 'wb') as f:
+                    pickle.dump(self.data, f)
+                os.replace(chemin + '.tmp', chemin)       # le fichier n'existe qu'entier
+                print(f"pilote : {len(self.data['pilote_angle'])} exemples -> {chemin}")
+                self.data = self.donnees_vides()          # prochain enregistrement : à part
+            if self.agent is not None and self.stats['n'] > 0:
+                chemin = chemin_ia(self.p('poids_a2c'))
+                self.agent.sauver(chemin)
+                print(f'pilote : réseau A2C -> {chemin}')
+        finally:
+            signal.signal(signal.SIGINT, ancien)
+
     def on_scan(self, msg: LaserScan):
         """Appelé à chaque tour du lidar (~10 Hz) : décider puis publier une commande."""
         t0 = time.perf_counter()
         angles, distances = scan_vers_tableaux(msg)
-
+        etiquette = None                                 # commande à enregistrer
         if self.etat == RaceState.RACING:
             self.cote_recul = None
-            braquage, angle_cible = self.calculer_braquage(angles, distances)
-            vitesse = self.calculer_vitesse(angles, distances, braquage)
-            self.publier_debogage(msg, angle_cible, angles, distances)
+            if self.p('mode_intelligent'):
+                vitesse, braquage = self.pilote_intelligent(angles, distances)
+                if self.p('enregistrer'):                # DAgger : le réseau conduit, mais
+                    etiquette = self.pilotage_classique(msg, angles, distances)  # on note
+                    # ce que le pilote classique AURAIT fait dans cette situation
+            else:
+                vitesse, braquage = self.pilotage_classique(msg, angles, distances)
+
         elif self.etat == RaceState.REVERSING:
             vitesse, braquage = self.se_degager(angles, distances)
         else:                                            # WAITING ou STOPPED
@@ -138,9 +307,22 @@ class Pilote(Node):
         cmd.drive.steering_angle = float(braquage)
         self.pub_drive.publish(cmd)
 
+        # ---------------- enregistrer pour le clonage --------
+        enregistrer = self.p('enregistrer')
+        if enregistrer:
+            v_note, b_note = etiquette or (vitesse, braquage)
+            self.data['scan_angle'].append(angles.astype(np.float32))
+            self.data['scan_distance'].append(distances.astype(np.float32))
+            self.data['pilote_etat'].append(int(self.etat))
+            self.data['pilote_angle'].append(float(b_note))
+            self.data['pilote_vitesse'].append(float(v_note))
+        elif self.enregistrait:                          # « enregistrer » vient de passer à false
+            self.sauvegarder()
+        self.enregistrait = enregistrer
+        # ------------------------------------------------------
         calcul_ms = (time.perf_counter() - t0) * 1e3
         self.get_logger().info(
-            f'état {self.etat}  v {vitesse:+.2f} m/s  braquage {math.degrees(braquage):+5.1f}°'
+            f'état {self.etat}  v {vitesse:+.2f} m/s  braquage {math.degrees(braquage):+5.1f}° {float(self.agent_action[0][1])}'
             f'  ({calcul_ms:.1f} ms)', throttle_duration_sec=1.0)
 
     # ---------------------------------------------------------------------------------
@@ -201,7 +383,7 @@ class Pilote(Node):
         AMÉLIORATION 3 : à vous d'inventer une vitesse VARIABLE. Questions pour démarrer :
         que se passe-t-il en virage quand on va trop vite ? Comment savoir, avec le scan
         seul, qu'un virage arrive ? Quelle distance faut-il pour freiner ?
-        (données physiques : README, §8)
+        (données physiques : README, §7)
         """
         devant = min(distance_secteur(angles, distances, -10, 10), self.us.avant)
         facteur = limiter(devant / self.p('distance_securite'), 0.3, 1.0)
@@ -235,6 +417,7 @@ def main(args=None, classe=Pilote):
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        noeud.sauvegarder()                              # données / réseau appris
         try:                                             # 2e Ctrl+C : contexte déjà fermé
             noeud.destroy_node()
             rclpy.try_shutdown()

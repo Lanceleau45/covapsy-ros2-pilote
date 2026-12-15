@@ -3,13 +3,19 @@ Pilote de BASE (copie figée du nœud pilote d'origine).  NE PAS MODIFIER.
 
 Sert d'ADVERSAIRE dans « covapsy duel » (exécutable « adversaire », niveaux lent / moyen /
 rapide réglés par paramètres dans launch/duel.launch.py). Votre code est dans pilote.py.
+
+L'adversaire (classe Adversaire, en bas du fichier) = ce pilote de base + UNE règle en plus :
+après une bousculade, s'il roule à contresens (service perception/sens_circuit), il fait
+demi-tour. Sinon il ferait des tours à l'envers et percuterait les autres de face.
 """
 import math
 import time
 
 from ackermann_msgs.msg import AckermannDriveStamped
 from covapsy_interfaces.msg import RaceState, Ultrasons
+from covapsy_interfaces.srv import SensCircuit
 from geometry_msgs.msg import Point
+from nav_msgs.msg import Odometry
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -200,6 +206,127 @@ class Pilote(Node):
         return -self.p('vitesse_recul'), braquage
 
 
+class Adversaire(Pilote):
+    """Pilote de base + retour dans le bon sens après un contresens.
+
+    Détection : le service perception/sens_circuit (couleurs des bordures, moyenne ~1 s)
+    est interrogé toutes les 0,5 s ; 3 réponses « contresens » d'affilée -> demi-tour.
+    Manœuvre : demi-tour en plusieurs fois, guidé par le cap de l'odométrie : en avant
+    braqué à fond, en arrière braqué à l'opposé, jusqu'à avoir tourné de ~180°.
+
+    Marche arrière : si une nouvelle marche arrière arrive peu après la précédente, celle-ci
+    n'a pas suffi (voiture coincée en biais) : on recule cette fois braqué de l'autre côté.
+    """
+
+    PERIODE_SENS = 0.5          # s entre deux questions au service
+    N_CONTRESENS = 3            # réponses « contresens » d'affilée avant de réagir
+    TOLERANCE_CAP = 0.5         # rad (~30°) : demi-tour fini à moins de ça du cap visé
+    DUREE_MAX = 15.0            # s : abandon d'un demi-tour qui n'aboutit pas
+    REPOS = 4.0                 # s sans écouter le service après une manœuvre (sa moyenne
+    #                             sur ~1 s dit encore « contresens » juste après)
+    RECUL_RAPPROCHE = 6.0       # s : marche arrière moins de 6 s après la précédente = échec
+
+    def __init__(self, nom='adversaire'):
+        super().__init__(nom)
+        self.declare_parameter('couleur_droite', 'vert', ParameterDescriptor(
+            description='couleur du mur de DROITE dans le bon sens (vert | rouge)'))
+        self.cap = None                  # cap odométrie (rad), None tant que pas d'odom
+        self.n_contresens = 0
+        self.demi_tour = None            # manœuvre en cours : dict, sinon None
+        self.repos_jusqua = None         # instant jusqu'auquel on ignore le service
+        self.attente = False             # une requête est en vol
+        self.dernier_recul = None        # (fin de la dernière marche arrière, côté choisi)
+        self.cote_impose = None          # côté imposé à la prochaine marche arrière
+        self.client_sens = self.create_client(SensCircuit, 'perception/sens_circuit')
+        self.create_subscription(Odometry, 'odom', self.on_odom, 10)
+        self.create_timer(self.PERIODE_SENS, self.verifier_sens)
+
+    def maintenant(self):
+        return self.get_clock().now().nanoseconds * 1e-9   # temps simulé (s)
+
+    def on_etat(self, msg: RaceState):
+        t = self.maintenant()
+        if msg.state == RaceState.REVERSING and self.etat != RaceState.REVERSING:
+            if self.dernier_recul is not None and t - self.dernier_recul[0] < self.RECUL_RAPPROCHE:
+                self.cote_impose = -self.dernier_recul[1]      # l'autre côté, cette fois
+        elif self.etat == RaceState.REVERSING and msg.state != RaceState.REVERSING:
+            if self.cote_recul is not None:
+                self.dernier_recul = (t, self.cote_recul)
+            self.cote_impose = None
+        super().on_etat(msg)
+
+    def se_degager(self, angles, distances):
+        if self.cote_recul is None and self.cote_impose is not None:
+            self.cote_recul = self.cote_impose
+        return super().se_degager(angles, distances)
+
+    def on_odom(self, msg: Odometry):
+        q = msg.pose.pose.orientation
+        self.cap = 2.0 * math.atan2(q.z, q.w)
+
+    # --- détection ---------------------------------------------------------------
+    def verifier_sens(self):
+        if (self.etat != RaceState.RACING or self.demi_tour is not None or self.attente
+                or self.cap is None or not self.client_sens.service_is_ready()
+                or (self.repos_jusqua is not None and self.maintenant() < self.repos_jusqua)):
+            return
+        droite = self.get_parameter('couleur_droite').value
+        gauche = 'rouge' if droite == 'vert' else 'vert'
+        self.attente = True
+        futur = self.client_sens.call_async(
+            SensCircuit.Request(couleur_droite=droite, couleur_gauche=gauche))
+        futur.add_done_callback(self.on_sens)
+
+    def on_sens(self, futur):
+        self.attente = False
+        r = futur.result()
+        if r is None or not r.success or r.sens != -1:
+            self.n_contresens = 0
+            return
+        self.n_contresens += 1
+        if self.n_contresens >= self.N_CONTRESENS and self.demi_tour is None:
+            self.get_logger().warning(f'contresens : demi-tour ({r.message})')
+            self.demi_tour = {'cible': self.cap + math.pi, 't0': self.maintenant(),
+                              'cote': None, 'phase': 'avant', 't_phase': self.maintenant()}
+            self.n_contresens = 0
+
+    # --- manœuvre ----------------------------------------------------------------
+    def on_scan(self, msg: LaserScan):
+        if self.demi_tour is None or self.etat != RaceState.RACING:
+            super().on_scan(msg)                     # pilote de base (ou marche arrière)
+            return
+        angles, distances = scan_vers_tableaux(msg)
+        vitesse, braquage = self.manoeuvrer(angles, distances)
+        cmd = AckermannDriveStamped()
+        cmd.header.stamp = msg.header.stamp
+        cmd.drive.speed, cmd.drive.steering_angle = float(vitesse), float(braquage)
+        self.pub_drive.publish(cmd)
+
+    def manoeuvrer(self, angles, distances):
+        d, t = self.demi_tour, self.maintenant()
+        ecart = math.atan2(math.sin(d['cible'] - self.cap), math.cos(d['cible'] - self.cap))
+        if abs(ecart) < self.TOLERANCE_CAP or t - d['t0'] > self.DUREE_MAX:
+            fini = abs(ecart) < self.TOLERANCE_CAP
+            self.get_logger().info(f"demi-tour {'terminé' if fini else 'abandonné'} "
+                                   f"en {t - d['t0']:.1f} s")
+            self.demi_tour, self.repos_jusqua = None, t + self.REPOS
+            return 0.0, 0.0
+        if d['cote'] is None:                        # tourner du côté le plus libre
+            g = distance_secteur(angles, distances, 30, 150)
+            dr = distance_secteur(angles, distances, -150, -30)
+            d['cote'] = 1.0 if g >= dr else -1.0
+        devant = min(distance_secteur(angles, distances, -25, 25), self.us.avant)
+        arriere = min(distance_secteur(angles, distances, 155, -155), self.us.arriere)
+        if d['phase'] == 'avant' and devant < 0.35:
+            d['phase'], d['t_phase'] = 'arriere', t
+        elif d['phase'] == 'arriere' and (arriere < 0.25 or t - d['t_phase'] > 1.5):
+            d['phase'], d['t_phase'] = 'avant', t
+        if d['phase'] == 'avant':
+            return 0.5, d['cote'] * BRAQUAGE_MAX
+        # en arrière, braquer à l'opposé fait pivoter le nez du même côté
+        return -0.5, -d['cote'] * BRAQUAGE_MAX
+
+
 def main(args=None, classe=Pilote):
     rclpy.init(args=args)
     noeud = classe()
@@ -216,4 +343,4 @@ def main(args=None, classe=Pilote):
 
 
 def main_adversaire(args=None):
-    main(args, classe=lambda: Pilote('adversaire'))
+    main(args, classe=Adversaire)

@@ -17,9 +17,10 @@ Bonne nouvelle : le pilote fourni **fonctionne déjà**. Il fait le tour de la p
 5. [Travailler au quotidien](#5-travailler-au-quotidien)
 6. [Exercices ROS 2](#6-exercices-ros-2)
 7. [Le défi vitesse](#7-le-défi-vitesse)
-8. [Le jour de la course](#8-le-jour-de-la-course)
-9. [Ça ne marche pas ?](#9-ça-ne-marche-pas-)
-10. [Petit glossaire](#10-petit-glossaire)
+8. [Un pilote qui apprend : clonage, puis A2C](#8-un-pilote-qui-apprend--clonage-puis-a2c)
+9. [Le jour de la course](#9-le-jour-de-la-course)
+10. [Ça ne marche pas ?](#10-ça-ne-marche-pas-)
+11. [Petit glossaire](#11-petit-glossaire)
 
 ---
 
@@ -131,6 +132,12 @@ stateDiagram-v2
 
 Le départ est automatique après 2 s en local, et donné par l'enseignant en course. En `WAITING` et `STOPPED`, la voiture reste immobile quoi que vous publiiez. En `REVERSING`, c'est à votre nœud de reculer (fonction `se_degager`).
 
+« Bloqué » veut dire l'une de ces deux choses :
+- un obstacle est à moins de 25 cm **droit devant** (lidar ou ultrason) ;
+- la voiture est **calée** : vous demandez d'avancer, mais ses roues ne tournent pas (odométrie). Cela arrive quand elle est coincée de biais contre un mur ou une autre voiture alors que l'avant paraît dégagé. La marche arrière dure alors au moins 1 s.
+
+Attention : après une marche arrière, votre pilote peut repartir **à contresens** s'il vise la direction la plus dégagée et que celle-ci est derrière lui. Le service « sens du circuit » (ci-dessous) permet de s'en rendre compte.
+
 ### Ce que votre nœud peut utiliser
 
 | Entrée | Contenu | À quoi ça sert |
@@ -172,12 +179,15 @@ Le service fait la moyenne de ce qu'il voit sur environ une seconde, car une seu
 ```
 student_ws/
 ├── equipe.yaml                        ← votre équipe (numéro, domaine, mode)
+├── ia/                                données et réseaux du pilote intelligent (§8)
 ├── covapsy                            ← la commande « covapsy »
 └── src/
     ├── covapsy_pilote/                ← VOTRE PAQUET : le seul que vous modifiez
     │   ├── covapsy_pilote/pilote.py   ← LE NŒUD : c'est ici que vous travaillez
     │   ├── covapsy_pilote/outils_scan.py   petites fonctions utiles pour le lidar
     │   ├── covapsy_pilote/pilote_base.py   l'adversaire des duels : NE PAS MODIFIER
+    │   ├── covapsy_pilote/behavioral_cloning.py   réseau de neurones + clonage (§8)
+    │   ├── covapsy_pilote/advantage_a2c.py        apprentissage par renforcement A2C (§8)
     │   ├── config/pilote.yaml         ← vos réglages (paramètres ROS 2)
     │   └── setup.py, package.xml      exécutables et dépendances
     ├── covapsy_student_bringup/       fichiers launch (sim, chrono, duel) : à lire
@@ -227,7 +237,7 @@ flowchart LR
 - **Une seule modification à la fois.** Sinon, impossible de savoir ce qui a aidé.
 - **Notez toujours ce que vous avez changé** avec `--note`, puis comparez avec `covapsy historique`.
 - Un écart de moins de 0,5 s entre deux chronos n'est **pas significatif** : deux mesures du même pilote diffèrent d'environ 0,3 s.
-- De temps en temps, **mesurez-vous aux autres** avec `covapsy duel` (voir §8).
+- De temps en temps, **mesurez-vous aux autres** avec `covapsy duel` (voir §7).
 
 ### La boîte à outils ROS 2
 
@@ -335,7 +345,7 @@ covapsy duel piste_officielle moyen       # adversaires à 1,5 m/s
 covapsy duel piste_officielle rapide      # adversaires à 1,8 m/s
 ```
 
-Quatre voitures partagent la piste, chacune dans son **namespace** : `/car1` pour vous, `/car2` à `/car4` pour les adversaires. Les adversaires sont le pilote de base, réglé à différentes vitesses. Il faut aller vite **et** gérer le trafic. Objectif : gagner au niveau `rapide`.
+Quatre voitures partagent la piste, chacune dans son **namespace** : `/car1` pour vous, `/car2` à `/car4` pour les adversaires. Les adversaires sont le pilote de base, réglé à différentes vitesses, avec une seule règle en plus : s'ils se retrouvent à contresens après une bousculade, ils font demi-tour (classe `Adversaire` de `pilote_base.py`). Il faut aller vite **et** gérer le trafic : votre voiture, elle, ne fait demi-tour que si **vous** le programmez (§6, « Un client de service »). Objectif : gagner au niveau `rapide`.
 
 ### Régler sans recompiler
 
@@ -381,7 +391,176 @@ Pour vérifier une idée, publiez la valeur qui vous intéresse sur un topic de 
 Un pilote rapide mais fragile perd la course. Visez **rapide et fiable**.
 
 
-## 8. Le jour de la course
+## 8. Un pilote qui apprend : clonage, puis A2C
+
+Jusqu'ici, c'est vous qui écrivez les règles de conduite. Dans cette partie, c'est **un réseau de neurones qui apprend à conduire**, en trois temps :
+
+```mermaid
+flowchart LR
+    C["Pilote classique<br/>(vos règles)"] -- "enregistrer" --> D[("ia/donnees_*.pkl<br/>scans + commandes")]
+    D -- "cloner" --> R["Clone<br/>imite le pilote classique"]
+    R -- "DAgger<br/>le clone conduit,<br/>le classique corrige" --> D
+    R -- "A2C<br/>essais + récompense" --> A["Pilote A2C<br/>fait mieux que le modèle"]
+```
+
+1. **Clonage** (*behavioral cloning*) : le réseau apprend à **imiter** le pilote classique. C'est de l'apprentissage supervisé : entrée = les 360 distances du lidar, sortie = (braquage, vitesse).
+2. **DAgger** : le clone conduit seul et se trompe ; le pilote classique note ce qu'il aurait fait à sa place ; on réentraîne le clone avec ces corrections.
+3. **A2C** (*Advantage Actor-Critic*) : on part du clone et on le laisse **essayer** de petites variations. Celles qui rapportent le plus de **récompense** sont gardées. Le réseau peut alors faire **mieux** que le pilote qu'il imitait.
+
+Tout est écrit en **NumPy** (pas de TensorFlow ni de PyTorch) : le même code tourne sur votre PC et sur la voiture, et vous pouvez lire chaque calcul.
+
+### Les fichiers et les réglages
+
+| Fichier | Rôle |
+| --- | --- |
+| `covapsy_pilote/behavioral_cloning.py` | le réseau (propagation avant et arrière écrites à la main) et l'entraînement du clone : commande `cloner` |
+| `covapsy_pilote/advantage_a2c.py` | l'agent A2C : un **acteur** (qui conduit) et un **critique** (qui juge) |
+| `covapsy_pilote/pilote.py` | `pilote_intelligent()` fait conduire le réseau, `calculer_recompense()` définit ce qu'est « bien conduire » |
+| `student_ws/ia/` | vos données (`donnees_<date>.pkl`) et vos réseaux (`poids_mlp.npz`, `poids_a2c.npz`) |
+
+Quatre paramètres de `config/pilote.yaml` choisissent ce que fait le nœud :
+
+| `enregistrer` | `mode_intelligent` | `apprentissage` | Ce qui se passe |
+| --- | --- | --- | --- |
+| `false` | `false` | `false` | pilote classique (par défaut) |
+| **`true`** | `false` | `false` | **étape 1** : le pilote classique conduit, tout est enregistré |
+| `false` | **`true`** | `false` | **étape 3** : le clone conduit |
+| **`true`** | **`true`** | `false` | **étape 4, DAgger** : le clone conduit, le pilote classique note ses corrections |
+| `false` | **`true`** | **`true`** | **étape 5, A2C** : le réseau explore et apprend en roulant |
+
+Comme tous les paramètres, ils se changent aussi en marche : `ros2 param set /pilote enregistrer true`. Les autres réglages (`a2c_sigma`, `a2c_gamma`, `distance_choc`, chemins des fichiers) sont décrits par `ros2 param describe /pilote <nom>`.
+
+### Étape 0 : mesurer le pilote classique
+
+C'est votre référence : le réseau devra faire au moins aussi bien.
+
+```bash
+covapsy chrono --note "pilote classique"
+```
+
+Un conseil : **améliorez d'abord votre pilote classique** (§7). Le clone ne fait qu'imiter : un meilleur modèle donne un meilleur clone.
+
+### Étape 1 : enregistrer le pilote classique
+
+1. Dans `config/pilote.yaml`, mettez `enregistrer: true` (les trois autres restent à `false`).
+2. Faites rouler la voiture sur **les trois circuits**, environ une minute chacun, puis fermez la fenêtre ou faites `Ctrl+C` :
+
+   ```bash
+   covapsy sim piste_officielle_obstacles
+   covapsy sim epingle
+   covapsy sim ovale_obstacles
+   ```
+
+3. À l'arrêt, le nœud affiche `pilote : 1747 exemples -> .../ia/donnees_2026-12-15_11h18m46.pkl`. **Chaque session crée un nouveau fichier** : rien n'est écrasé, les pistes s'additionnent.
+
+Pour aller plus vite, la simulation peut tourner 3 fois plus vite que le temps réel, sans fenêtre :
+
+```bash
+covapsy sim epingle facteur_temps_reel:=3.0 affichage:=false
+```
+
+### Étape 2 : entraîner le clone
+
+La première fois seulement, compilez pour créer la commande `cloner` (puis ouvrez un nouveau terminal) :
+
+```bash
+covapsy compiler
+```
+
+Puis entraînez le réseau sur **tous** les fichiers du dossier `ia/` :
+
+```bash
+ros2 run covapsy_pilote cloner ia/
+```
+
+```
+  ia/donnees_2026-12-15_11h18m46.pkl : 1725 exemples
+  ia/donnees_2026-12-15_11h19m51.pkl : 1641 exemples
+3827 exemples en course au total, entrée 360, sortie 2
+époque    0  perte apprentissage 0.03468  perte test 0.03386
+époque   10  ...
+poids enregistrés : .../ia/poids_mlp.npz
+```
+
+- La **perte d'apprentissage** mesure l'erreur sur les exemples qui servent à apprendre, la **perte de test** sur des exemples mis de côté. Si la perte de test remonte pendant que l'autre baisse, le réseau apprend par cœur au lieu de comprendre.
+- Options : `--epoques 300`, `--caches 64` (taille de la couche cachée), `--lr 5e-4` (pas d'apprentissage). Changez-en **une seule à la fois**.
+- Seuls les scans pris **en course** servent (pas ceux sur la grille ni en marche arrière). Un enregistrement raté ? Supprimez son fichier et relancez `cloner`.
+
+### Étape 3 : laisser conduire le clone
+
+Dans `config/pilote.yaml` : `enregistrer: false`, `mode_intelligent: true`. Puis :
+
+```bash
+covapsy sim piste_officielle_obstacles
+covapsy chrono --note "clone"
+```
+
+Le nœud affiche `pilote intelligent : réseau .../ia/poids_mlp.npz`. **Ne soyez pas surpris si le clone échoue** : sur nos essais, il s'arrêtait au bout d'un mètre, alors que sa perte de test était excellente. Pourquoi ? Il n'a vu que des situations où le pilote classique conduisait bien. À sa première petite erreur, il se retrouve dans une situation **jamais vue**, y répond n'importe quoi, et s'éloigne encore plus. C'est la **dérive de distribution**, le défaut connu du clonage. L'étape suivante la corrige.
+
+### Étape 4 : DAgger, corriger le clone
+
+1. Dans `config/pilote.yaml` : `enregistrer: true` **et** `mode_intelligent: true`.
+2. Refaites les trois circuits (étape 1). Cette fois, **le clone conduit**, mais pour chaque scan c'est la commande du **pilote classique** qui est enregistrée : les situations où le clone se perd sont désormais dans les données, avec la bonne réponse.
+3. Réentraînez sur tout le dossier : `ros2 run covapsy_pilote cloner ia/`.
+4. Recommencez 2 ou 3 fois, puis mesurez avec `enregistrer: false` : `covapsy chrono --note "clone DAgger 2"`.
+
+À titre indicatif, sur nos essais : le clone seul abandonnait sur deux circuits ; après **2 itérations** de DAgger, il finissait les trois circuits, un peu plus vite que le pilote classique qu'il imitait.
+
+### Étape 5 : l'A2C, faire mieux que le modèle
+
+Le clone ne peut pas dépasser son modèle : il l'imite. L'A2C, lui, **cherche** à maximiser une récompense. À chaque scan (~10 Hz) :
+
+| | Ce que fait l'A2C | Dans le code (`advantage_a2c.py`) |
+| --- | --- | --- |
+| 1 | l'**acteur** propose une commande, plus un petit bruit d'exploration | `choose_action` : `u = μ(s) + σ·ε` |
+| 2 | la voiture roule, on calcule la **récompense** r de cette commande | `calculer_recompense` dans `pilote.py` |
+| 3 | le **critique** estime V(s), la récompense future attendue ; l'**avantage** δ = r + γ·V(s') − V(s) dit si le résultat est meilleur ou moins bon que prévu | `learn` |
+| 4 | δ > 0 : la commande essayée devient plus probable ; δ < 0 : moins probable | `learn` (acteur) |
+
+L'acteur **démarre avec les poids du clone** : la voiture sait déjà faire le tour, l'A2C n'a plus qu'à l'améliorer. Pendant les 500 premiers pas, seul le critique apprend (échauffement).
+
+1. Dans `config/pilote.yaml` : `enregistrer: false`, `mode_intelligent: true`, `apprentissage: true`.
+2. Laissez la voiture apprendre **plusieurs minutes** (le plus rapide : sans fenêtre, 3 fois le temps réel) :
+
+   ```bash
+   covapsy sim piste_officielle_obstacles facteur_temps_reel:=3.0 affichage:=false
+   ```
+
+   Toutes les 2 s, le nœud affiche ses progrès : `A2C pas 2874  récompense moy. +0.389  chocs 3`. La récompense moyenne doit monter. Pendant l'apprentissage, l'exploration provoque quelques chocs : c'est normal.
+
+3. `Ctrl+C` : le réseau est sauvé dans `ia/poids_a2c.npz` (et le critique dans `ia/poids_a2c_critique.npz`). Il est aussi sauvé tous les 1000 pas.
+4. Relancer **reprend** l'apprentissage là où il s'était arrêté. Variez les circuits.
+5. Mesurez **sans exploration** : `apprentissage: false` (gardez `mode_intelligent: true`), puis `covapsy chrono --note "A2C 10 min"`.
+
+À titre indicatif, sur nos essais : environ 10 minutes simulées d'A2C sur la seule piste officielle ont fait passer le score de 224 s (pilote classique) à **131 s**, sur les trois circuits.
+
+**Attention** : quand `ia/poids_a2c.npz` existe, c'est lui que le nœud charge, et non le clone. Pour repartir du clone (par exemple après l'avoir réentraîné), supprimez `ia/poids_a2c.npz` et `ia/poids_a2c_critique.npz`.
+
+### La récompense : c'est vous qui décidez (AMÉLIORATION 5)
+
+L'A2C optimise **exactement** ce que calcule `calculer_recompense()` dans `pilote.py`, ni plus, ni moins. Celle fournie :
+
+- aller vite rapporte (jusqu'à +1 à 3 m/s) ;
+- passer à moins de 0,5 m d'un mur coûte jusqu'à −0,5 ;
+- un choc (un point du scan à moins de `distance_choc`, ou un passage en marche arrière) vaut −1 et termine l'épisode.
+
+Des questions pour chercher :
+
+1. La voiture apprend-elle à couper les virages au ras des murs ? À zigzaguer ? Comment la récompense l'y encourage-t-elle ?
+2. Que se passe-t-il si un choc coûte −5 au lieu de −1 ? Si la vitesse ne rapporte plus rien ?
+3. Comment récompenser une conduite **souple** (peu de changements de braquage d'un scan à l'autre) ?
+4. `a2c_sigma` règle l'exploration : trop petit, l'A2C ne découvre rien ; trop grand ? `a2c_gamma` règle l'importance du futur : que change 0,8 ou 0,99 ?
+
+Comme toujours : **une seule modification à la fois**, et mesurez avec `covapsy chrono --note`.
+
+### Bon à savoir
+
+- Le réseau se calcule en environ 1,5 ms par scan, très loin de la limite de 50 ms (§7, les règles).
+- Les données (`ia/*.pkl`) sont ignorées par git (trop volumineuses). Les réseaux (`ia/*.npz`) sont petits : **commitez-les**, votre pilote en a besoin le jour de la course.
+- Le jour de la course, mettez `apprentissage: false` : on n'explore pas pendant une course.
+- Pour expérimenter sans ROS (dans un notebook par exemple), les classes `MLP`, `PiloteClone` et `ActorCritic` s'importent directement : `from covapsy_pilote.advantage_a2c import ActorCritic`.
+
+## 9. Le jour de la course
 
 Le jour J, votre nœud reste sur votre PC. Le simulateur, l'arbitre et les autres voitures tournent sur le PC de l'enseignant. Une **passerelle** fait le lien et ne laisse passer que ce dont votre pilote a besoin.
 
@@ -432,7 +611,7 @@ Votre page équipe affiche la manche, le sens, la couleur de la bordure de droit
 
 Une voiture retirée ne gêne pas les autres. Elle revient à la manche suivante.
 
-## 9. Ça ne marche pas ?
+## 10. Ça ne marche pas ?
 
 Pas de panique, voici les problèmes les plus fréquents.
 
@@ -448,9 +627,13 @@ Pas de panique, voici les problèmes les plus fréquents.
 | un paramètre n'a aucun effet | est-il bien lu dans `on_scan` avec `self.p('nom')` ? |
 | un nouveau fichier ou exécutable est introuvable | `covapsy compiler`, puis nouveau terminal |
 | rviz2 n'affiche rien | avez-vous mis `use_sim_time:=true` ? Le *Fixed Frame* est-il bien `car1/laser` ou `car1/odom` ? |
+| `pilote intelligent impossible (aucun réseau …)` | pas encore de clone : faites les étapes 1 et 2 du §8. Le nœud repasse tout seul en pilote classique |
+| `cloner` : `aucun fichier .pkl trouvé` | rien n'a été enregistré : `enregistrer: true`, puis un `covapsy sim` arrêté par `Ctrl+C` (§8, étape 1) |
+| le clone s'arrête ou tourne en rond | normal au début : faites DAgger (§8, étape 4) |
+| après un nouveau `cloner`, rien ne change | un `ia/poids_a2c.npz` existe et passe avant le clone : supprimez-le (§8, étape 5) |
 | « Reopen in Container » échoue (certificat) | copiez les certificats du proxy dans `.devcontainer/certificats/`, puis *Rebuild Container* |
 
-## 10. Petit glossaire
+## 11. Petit glossaire
 
 | Mot | Ce que ça veut dire |
 | --- | --- |
@@ -464,6 +647,11 @@ Pas de panique, voici les problèmes les plus fréquents.
 | **domaine** (`ROS_DOMAIN_ID`) | un « réseau » ROS 2 à part : chaque équipe a le sien |
 | **QoS** | les règles de livraison d'un topic : fiable ou « au mieux », dernier message gardé ou non |
 | **tf2, repère** | la position des repères les uns par rapport aux autres (`car1/odom → car1/base_link → car1/laser`) |
+| **réseau de neurones** | une fonction à beaucoup de réglages (les **poids**) que l'on ajuste sur des exemples ; ici scan → commande |
+| **clonage** (*behavioral cloning*) | apprendre à un réseau à imiter un pilote à partir de ses enregistrements |
+| **DAgger** | le clone conduit, l'expert note ce qu'il aurait fait, on réentraîne : corrige la dérive du clone |
+| **A2C** (*Advantage Actor-Critic*) | apprentissage par renforcement : un acteur conduit, un critique estime si c'était mieux ou moins bien que prévu (l'**avantage**) |
+| **récompense** | la note donnée à chaque commande ; l'A2C apprend à en gagner le plus possible |
 | **temps simulé** (`use_sim_time`) | les nœuds suivent l'horloge du simulateur (`/clock`), pas celle du PC |
 
 

@@ -23,6 +23,7 @@ setup(
         'console_scripts': [
             'pilote = covapsy_pilote.pilote:main',                 # VOTRE pilote
             'adversaire = covapsy_pilote.pilote_base:main_adversaire',   # pilote de base figé
+            'cloner = covapsy_pilote.behavioral_cloning:main',   # entraîner le clone
         ],
     },
 )
