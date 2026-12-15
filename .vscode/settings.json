@@ -6,5 +6,6 @@
         "**/__pycache__": true,
         "**/build": true,
         "**/log": true
-    }
+    },
+    "cmake.sourceDirectory": "C:/Users/gaspa/Documents/covapsy-ros2-pilote/student_ws/src/covapsy_interfaces"
 }
